@@ -2,6 +2,8 @@ import { useState, useMemo, useEffect, useRef, useCallback, useSyncExternalStore
 import { clampScheduleZoom, getScheduleFitPercent, getScheduleGridPoint, getScheduleStartMinutes } from './scheduleZoom';
 import { resolveWeekLayout, readWeekDensity, saveWeekDensity } from './scheduleLayout.js';
 import ScheduleActions from './ScheduleActions.jsx';
+import TextScheduleImport from './TextScheduleImport.jsx';
+import { commitTextImport } from './textScheduleImport.js';
 import { readScheduleView, resolveScheduleView, saveScheduleView, compactScheduleSnapshot, subscribeCompactSchedule } from './scheduleView.js';
 import MonthlyReports from './MonthlyReports.jsx';
 import TuitionPackages from './TuitionPackages.jsx';
@@ -507,6 +509,8 @@ export default function App() {
   const [isStatisticsOpen, setIsStatisticsOpen] = useState(false);
   const [isReportsOpen, setIsReportsOpen] = useState(false);
   const [isTuitionOpen, setIsTuitionOpen] = useState(false);
+  const [isTextScheduleOpen, setIsTextScheduleOpen] = useState(false);
+  const closeTextSchedule = useCallback(() => setIsTextScheduleOpen(false), []);
   const closeTuition = useCallback(() => setIsTuitionOpen(false), []);
   const closeReports = useCallback(() => setIsReportsOpen(false), []);
   const [zoneConverter, setZoneConverter] = useState(null);
@@ -744,6 +748,7 @@ export default function App() {
             setIsNameManagerOpen(false); setIsTitleDropdownOpen(false);
             setIsStatisticsOpen(false); setIsReportsOpen(false); setIsExportModalOpen(false);
             setIsTuitionOpen(false);
+            setIsTextScheduleOpen(false);
             setIsTuitionBindingOpen(false);
             setIsAIModalOpen(false); setScheduleAnalysisResult('');
             setZoneConverter(null); setMoveConfirmInfo(null); setDragInfo(null);
@@ -1016,6 +1021,35 @@ export default function App() {
       },
     });
   }, [courses, tuition.state, tuition.results, user, applyCourseBindings, publishCourseRows]);
+
+  const handleTextScheduleImport = async command => {
+    if (saveInFlightRef.current) throw Error('正在保存，请勿重复添加。');
+    if (!user || !canEdit || dataState !== 'ready') throw Error('请先登录并联网确认课表。');
+    const owner = user.uid;
+    saveInFlightRef.current = true; setSyncing(true); setRestoreError('');
+    try {
+      const result = await commitTextImport(command, {
+        userId: owner, isCurrentUser: () => activeUserIdRef.current === owner,
+        readCourses: async () => {
+          const snapshot = await getDocs(getCoursesRef(owner));
+          const rows = snapshot.docs.filter(item => item.id !== '_metadata_').map(item => ({ ...item.data(), id: item.id }));
+          return { fromCache: snapshot.metadata?.fromCache, courses: normalizeCourseDataset(rows, 'text-import-check', currentWeekId) };
+        },
+        createBatch: courseWriteBatch,
+        courseRef: id => doc(db, 'artifacts', FIXED_APP_ID, 'users', owner, 'courses', id),
+        normalizeCourse, tuitionReady: tuition.state.status === 'ready',
+      });
+      if (result.firstRecord) {
+        const [year, month, day] = result.firstRecord.weekId.split('-').map(Number);
+        setViewWeekStart(new Date(year, month - 1, day));
+        if (timeToMinutes(result.firstRecord.startTime) < 480 || timeToMinutes(result.firstRecord.startTime) + result.firstRecord.duration > 1440) setScheduleView('list');
+      }
+      return result;
+    } finally {
+      saveInFlightRef.current = false;
+      if (activeUserIdRef.current === owner) setSyncing(false);
+    }
+  };
 
   const getDraftTuitionAccount = () => {
     if (formData.pendingTuitionChanged) return formData.pendingTuitionAccountId || '';
@@ -1895,6 +1929,7 @@ export default function App() {
               {!compactSchedule && scheduleView === 'week' && <div role="group" aria-label="周课表布局" className="flex items-center p-1 rounded-xl border border-slate-200 bg-slate-50">
                 {[['comfort', '舒适'], ['compact', '紧凑']].map(([value, label]) => <button key={value} type="button" aria-pressed={weekDensity === value} onClick={() => changeWeekDensity(value)} title={value === 'compact' ? '减少留白，保留清晰字号；必要时允许滚动' : '恢复舒展的时间轴与卡片间距'} className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors ${weekDensity === value ? 'bg-white text-indigo-700 shadow-sm ring-1 ring-slate-200/70' : 'text-slate-500 hover:text-slate-800'}`}>{label}</button>)}
               </div>}
+              <button type="button" disabled={syncing} onClick={() => setIsTextScheduleOpen(true)} className="h-11 md:h-auto px-2.5 md:px-3 md:py-2.5 rounded-xl border border-sky-200 bg-sky-50 text-sky-700 text-xs md:text-sm font-bold hover:bg-sky-100 disabled:opacity-40">文字排课</button>
               <button type="button" disabled={!canEdit || syncing} onClick={() => { setHideEmptyOverlay(true); openModal(); }} className="h-11 md:h-auto flex-1 md:flex-none justify-center bg-indigo-600 text-white px-2.5 md:px-4 md:py-2.5 rounded-xl text-xs md:text-sm font-black shadow-sm hover:bg-indigo-700 disabled:opacity-40 flex items-center gap-1 whitespace-nowrap"><Plus size={17} />新增排课</button>
               {!compactSchedule && undoButton}
               <ScheduleActions compact={compactSchedule}>
@@ -1941,6 +1976,7 @@ export default function App() {
       {(loadError || restoreError || dataState === 'cached') && <div role="alert" className={`shrink-0 px-4 py-3 text-xs flex flex-wrap items-center gap-2 ${loadError || restoreError ? 'bg-red-50 text-red-700' : 'bg-amber-50 text-amber-800'}`}><span className="flex-1">{loadError || restoreError || '当前为离线缓存。编辑保存需等待网络恢复；未收到服务器确认前不会显示已同步。'}</span>{loadError && <button disabled={syncing} onClick={() => { setDataState('loading'); setLoadError(''); setLoadAttempt(value => value + 1); }} className="underline font-bold">重试读取</button>}{restoreError && <button onClick={() => setRestoreError('')} className="font-bold underline">知道了</button>}</div>}
 
       {isReportsOpen && <MonthlyReports courses={statisticsCourses} collectLessons={collectCompletedLessons} now={statisticsNow} andy={andy} onClose={closeReports} />}
+      {isTextScheduleOpen && <TextScheduleImport key={user?.uid || 'signed-out'} courses={courses} ready={dataState === 'ready' && !loadError} accounts={tuition.state.accounts} tuitionReady={tuition.state.status === 'ready'} onImport={handleTextScheduleImport} onClose={closeTextSchedule} />}
       {isTuitionOpen && <TuitionPackages key={user?.uid || 'signed-out'} state={tuition.state} results={tuition.results} pending={tuition.pending} onCommand={async command => { await tuition.commit(command); setStatisticsNow(new Date()); }} courses={courses} now={statisticsNow} viewWeekId={viewWeekId} onClose={closeTuition} />}
       {zoneConverter && <TimeZoneConverter initial={zoneConverter} onClose={closeZoneConverter} onUse={applyConvertedTime} />}
       {isStatisticsOpen && statisticsResult && (

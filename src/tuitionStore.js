@@ -89,7 +89,9 @@ export const createCourseWriteBatch = ({ db, appId, userId, isCurrentUser, befor
   if (appId !== 'stable-schedule-private-v999' || !safeId(userId)) throw Error('课程用户命名空间无效');
   const ref = (collection, id) => sdk.doc(db, 'artifacts', appId, 'users', userId, collection, id);
   const before = new Map(beforeCourses.map(row => [row.id, row]));
+  let transactionStarted = false;
   const api = {
+    get transactionStarted() { return transactionStarted; },
     set: (target, data) => { ops.push({ method: 'set', target, data }); },
     update: (target, data) => { ops.push({ method: 'update', target, data }); },
     delete: target => { ops.push({ method: 'delete', target }); },
@@ -130,6 +132,7 @@ export const createCourseWriteBatch = ({ db, appId, userId, isCurrentUser, befor
       if (hasImpact && !await confirmImpact(plan)) throw Error('已取消操作，课程与课包均未修改');
       const now = Date.now();
       let receipt;
+      transactionStarted = true;
       await sdk.runTransaction(db, async transaction => {
         // Start independent reads together. Keep every read inside this transaction
         // (and rebuild on retries), so faster saves retain conflict protection.

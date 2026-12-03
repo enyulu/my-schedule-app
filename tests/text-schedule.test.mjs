@@ -55,6 +55,41 @@ test('trailing alternative clocks are retained as uncertainty, not silently disc
   }
 });
 
+test('bilingual date annotations are not mistaken for alternative course times', () => {
+  for (const text of [
+    '2026年12月17日（周四 / 17th Dec 2026 Thurs）：18:00 - 20:00',
+    '2026年12月30日（周三 / 30th December 2026 Wed）：18:00 - 19:30',
+    '2027年1月3日（周日 / 3rd Jan 2027 Sun）：18:00 - 19:30',
+  ]) {
+    const parsed = parseScheduleText(text, { year: 2026 });
+    const [result] = inspect(parsed.rows);
+    assert.equal(result.status, 'free', text);
+    assert.equal(result.warnings.length, 0);
+    assert.match(parsed.rows[0].source, /17th|30th|3rd/);
+  }
+});
+
+test('a conflicting English date annotation still requires explicit review', () => {
+  const parsed = parseScheduleText('2026年12月17日（周四 / 18th Dec 2026 Fri）：18:00 - 20:00');
+  const [result] = inspect(parsed.rows);
+  assert.equal(result.status, 'unresolved');
+  assert.ok(result.warnings.some(message => /日期.*不一致/.test(message)));
+});
+
+test('bilingual annotations do not hide a real alternative clock after the course range', () => {
+  const parsed = parseScheduleText('2026年12月17日（周四 / 17th Dec 2026 Thurs）：18:00 - 20:00 / 21:00');
+  const [result] = inspect(parsed.rows);
+  assert.equal(result.status, 'unresolved');
+  assert.ok(result.warnings.some(message => /其他时间/.test(message)));
+});
+
+test('an English-looking date after a clock cannot consume the minutes and bypass review', () => {
+  const rows = parseScheduleText('2026年12月17日 18:00-20:00（备用 21:17 Dec 2026）').rows
+    .map(item => ({ ...item, recordId: 'text-clock-annotation' }));
+  assert.equal(inspect(rows)[0].status, 'unresolved');
+  assert.throws(() => prepareTextImport({ ...options, rows }, []), /待确认/);
+});
+
 test('duration-only inferred end and weekday mismatch require deliberate row review', () => {
   const parsed = parseScheduleText('12月17日 周日 18:00 上1.5小时', { year: 2026 });
   assert.equal(parsed.rows[0].endTime, '19:30');
@@ -97,6 +132,29 @@ test('candidates conflict with each other, but unselected candidates do not bloc
   const a = row(), b = row('2026-12-17', '19:00', '21:00', { id: 'r2', recordId: 'text-test2' });
   assert.ok(inspect([a, b]).every(item => item.status === 'conflict'));
   assert.equal(inspect([a, { ...b, selected: false }])[0].status, 'free');
+});
+
+test('excluded candidates retain peer-conflict details while a selected nonconflicting course stays free', () => {
+  const a = row('2026-12-17', '18:00', '20:00', { selected: false });
+  const b = row('2026-12-17', '19:00', '21:00', { id: 'r2', recordId: 'text-test2', selected: false });
+  const c = row('2026-12-18', '10:00', '11:00', { id: 'r3', recordId: 'text-test3' });
+  const result = inspect([a, b, c]);
+  assert.equal(result.length, 3);
+  assert.equal(result[0].status, 'conflict');
+  assert.equal(result[1].status, 'conflict');
+  assert.equal(result[0].conflicts[0].title, '本批第2堂');
+  assert.equal(result[0].conflicts[0].overlapMinutes, 60);
+  assert.equal(result[2].status, 'free');
+});
+
+test('selecting one competing candidate makes it addable and leaves the excluded competitor explained', () => {
+  const a = row(), b = row('2026-12-17', '19:00', '21:00', { id: 'r2', recordId: 'text-test2', selected: false });
+  const result = inspect([a, b]);
+  assert.equal(result[0].status, 'free');
+  assert.equal(result[1].status, 'conflict');
+  assert.equal(result[1].conflicts[0].title, '本批第1堂');
+  assert.equal(result[1].conflicts[0].overlapMinutes, 60);
+  assert.equal(prepareTextImport({ ...options, rows: [a, b] }, []).records.length, 1);
 });
 
 test('same learner/time duplicate is distinct from another learner conflict', () => {

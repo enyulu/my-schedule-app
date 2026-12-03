@@ -4,6 +4,8 @@ const pad = value => String(value).padStart(2, '0');
 const datePattern = /(?<![\d:])(?:(\d{4})\s*[年/.-]\s*)?(\d{1,2})\s*[月/.-]\s*(\d{1,2})\s*日?(?![\d:]|\s*(?:小时|课时|hours?\b|h\b))/i;
 const clock = '(?:(?:上午|下午|晚上|早上|中午|凌晨)\\s*)?\\d{1,2}(?::\\d{2}|点(?:半|\\d{1,2}分?)?)?\\s*(?:am|pm)?';
 const rangePattern = new RegExp(`(?<!\\d)(${clock})\\s*[-—–−~～至到]\\s*(${clock})(?!\\d)`, 'gi');
+const englishDatePattern = /(?<![\d:])\b(\d{1,2})(?:st|nd|rd|th)?\s+(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+(\d{4})\b/gi;
+const monthNames = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
 const validDate = date => /^\d{4}-\d{2}-\d{2}$/.test(date || '') && Number(date.slice(0, 4)) >= 1900
   && Number(date.slice(0, 4)) <= 2100 && shiftDate(date, 0) === date;
 const validWeek = date => validDate(date) && new Date(`${date}T00:00:00Z`).getUTCDay() === 1;
@@ -50,6 +52,12 @@ export function parseScheduleText(text, { year } = {}) {
     }
     const weekday = source.match(/(?:星期|周|礼拜)([一二三四五六日天1-7])/);
     row.multipleDates = Boolean(dateMatch && datePattern.test(rest));
+    // Bilingual date labels are not time alternatives. Retain their dates for
+    // comparison at review time, including after the user edits the chosen date.
+    rest = rest.replace(englishDatePattern, (_, day, month, annotationYear) => {
+      (row.annotationDates ||= []).push(`${annotationYear}-${pad(monthNames.indexOf(month.slice(0, 3).toLowerCase()) + 1)}-${pad(Number(day))}`);
+      return ' ';
+    });
     row.weekday = weekday ? /[1-7]/.test(weekday[1]) ? Number(weekday[1]) - 1 : '一二三四五六日'.indexOf(weekday[1].replace('天', '日')) : null;
     const duration = rest.match(/(\d+(?:\.\d+)?)\s*(小时|课时|分钟|hours?\b|hrs?\b|min(?:utes?)?\b)/i);
     row.statedMinutes = duration ? Math.round(Number(duration[1]) * (/分钟|^min/i.test(duration[2]) ? 1 : 60)) : null;
@@ -106,6 +114,7 @@ function resolveRow(row, { timeZone, yearConfirmed }) {
   if (row.inferredEnd) result.warnings.push('结束时间按文字时长推算，请核对。');
   if (row.inferredPeriod) result.warnings.push('部分时间的上午／下午按上下文补全，请核对起止时间。');
   if (row.extraTimes) result.warnings.push('原文还包含其他时间或备选时间，请编辑为确定的起止时间后确认。');
+  if (row.annotationDates?.some(date => !validDate(date) || date !== row.date)) result.warnings.push('原文英文日期与当前上课日期不一致，请核对日期。');
   if (result.warnings.length && !row.reviewed) result.errors.push('请核对本行提示，并勾选“按本行编辑结果使用”。');
   return result;
 }
@@ -161,11 +170,16 @@ export function inspectTextSchedule(rows, options) {
           }
         }
       }
-      if (item.selected !== false) for (const other of results) {
-        if (other === item || other.selected === false || !other.beijing) continue;
+      for (const other of results) {
+        // Exclusion controls the write plan, not visibility of its reason.
+        // Selected rows ignore excluded peers; excluded rows still explain all
+        // competing candidates so "only free" never erases their diagnostics.
+        // App applies confirmed imports to courses before onImport resolves.
+        if (other === item || other.imported || !other.beijing || item.selected !== false && other.selected === false) continue;
         const overlapMinutes = overlap(item, other);
         if (overlapMinutes > 0) item.conflicts.push({ kind: 'batch', title: `本批第${results.indexOf(other) + 1}堂`, date: other.beijing.date,
-          startsAt: other.startsAt, endsAt: other.endsAt, overlapMinutes, duplicate: item.startsAt === other.startsAt && item.endsAt === other.endsAt });
+          startsAt: other.startsAt, endsAt: other.endsAt, overlapMinutes, candidateSelected: other.selected !== false,
+          duplicate: item.startsAt === other.startsAt && item.endsAt === other.endsAt });
       }
     }
     item.errors = [...new Set(item.errors)];

@@ -35,13 +35,20 @@ export default function TextScheduleImport({ courses, ready, accounts, tuitionRe
   const source = courses.find(course => course.id === profile.sourceCourseId);
   const currentProfile = useMemo(() => ({ ...source, ...profile }), [source, profile]);
   const results = useMemo(() => inspectTextSchedule(rows, { courses, timeZone, yearConfirmed, ready, profile: currentProfile }), [rows, courses, timeZone, yearConfirmed, ready, currentProfile]);
-  const fingerprint = JSON.stringify({ text, year, timeZone, yearConfirmed, profile, accountId, rows: rows.map(row => ({ ...row, selected: undefined })) });
+  const fingerprint = JSON.stringify({ text, year, timeZone, yearConfirmed, profile, accountId, rows: rows.map(row => ({ ...row, selected: undefined, imported: undefined })) });
   const parsedCurrent = text === parsed.text && year === parsed.year;
   const checked = parsedCurrent && fingerprint === checkedKey && rows.length > 0;
   const selected = results.filter(row => row.selected !== false && !row.imported);
+  const excluded = results.filter(row => row.selected === false && !row.imported);
   const selectionReady = selected.length > 0 && selected.every(row => row.status === 'free');
   const profileReady = profile.title.trim() && ['A', 'B', 'P'].includes(profile.category) && profile.price !== '' && Number.isFinite(Number(profile.price)) && Number(profile.price) >= 0;
   const locked = busy || retry;
+  const addDisabledReason = !rows.length ? '请先识别排课文字。' : !parsedCurrent ? '原文或参考年份已更改，请重新识别，再检查空档。'
+    : !ready ? '课表尚未联网确认，暂不能添加。' : !checked ? '请先点击“仅检查空档”，再选择要添加的课程。'
+    : !selected.length ? '当前没有勾选课程；未选入的课程仍保留在列表中。'
+    : !selectionReady ? '勾选中还有冲突、重复或待确认课程；请核对，或点击“只选可安排”。'
+    : !profileReady ? '添加前请补全学员／课程名称、课程类别和有效单价。'
+    : accountId && !tuitionReady ? '课时包尚未联网确认，请稍后重试。' : '';
 
   const requestClose = () => {
     if (busyRef.current) return;
@@ -99,7 +106,7 @@ export default function TextScheduleImport({ courses, ready, accounts, tuitionRe
       if (!mounted.current) return;
       const ids = new Set(command.rows.filter(row => row.selected !== false).map(row => row.recordId));
       setRows(previous => previous.map(row => ids.has(row.recordId) ? { ...row, imported: true, selected: false } : row));
-      retryRef.current = null; setRetry(false); setCheckedKey('');
+      retryRef.current = null; setRetry(false);
       setSuccess(`已确认 ${result.count} 堂课程：新增 ${result.added} 堂${result.alreadySaved ? `，此前已保存 ${result.alreadySaved} 堂，未重复添加` : ''}。可关闭查看课表。`);
     } catch (failure) {
       if (mounted.current) {
@@ -137,11 +144,12 @@ export default function TextScheduleImport({ courses, ready, accounts, tuitionRe
         </div>
 
         {rows.length > 0 && <section className="space-y-3" aria-label="识别结果">
-          <div className="flex flex-wrap items-center justify-between gap-2"><div><h3 className="font-black text-slate-800 text-sm">③ 核对每堂课</h3><p className="text-xs text-slate-500 mt-1">{rows.length}堂识别结果 · {selected.length}堂已勾选{checked && ` · 共${hours(selected.reduce((sum, row) => sum + (row.minutes || 0), 0))}课时`}</p></div><button type="button" disabled={!checked || locked} onClick={() => setRows(previous => previous.map(row => ({ ...row, selected: !row.imported && results.find(item => item.id === row.id)?.status === 'free' })))} className="px-3 py-2 rounded-xl text-xs font-bold border border-emerald-100 text-emerald-700 bg-emerald-50 disabled:opacity-40">只选可安排</button></div>
+          <div className="flex flex-wrap items-center justify-between gap-2"><div><h3 className="font-black text-slate-800 text-sm">③ 核对每堂课</h3><p className="text-xs text-slate-500 mt-1">{rows.length}堂识别结果 · {selected.length}堂已勾选{excluded.length > 0 && ` · ${excluded.length}堂未选入`}{checked && ` · 共${hours(selected.reduce((sum, row) => sum + (row.minutes || 0), 0))}课时`}</p></div><button type="button" disabled={!checked || locked} onClick={() => setRows(previous => previous.map(row => ({ ...row, selected: !row.imported && results.find(item => item.id === row.id)?.status === 'free' })))} className="px-3 py-2 rounded-xl text-xs font-bold border border-emerald-100 text-emerald-700 bg-emerald-50 disabled:opacity-40">只选可安排</button></div>
+          <p className="text-xs leading-relaxed text-slate-500">全部课程都会保留显示；“只选可安排”只改变勾选，不隐藏冲突课程。未选入的课程不会保存，可调整时间后重新检查。</p>
           {!checked && <p className="text-xs p-3 rounded-xl bg-indigo-50 text-indigo-700">核对或修改后，点击底部“仅检查空档”。此步骤不会保存课程。</p>}
           {checked && <div aria-live="polite" className="flex flex-wrap gap-2">{Object.entries(statuses).map(([key, value]) => <span key={key} className={`px-3 py-1.5 rounded-full border text-xs font-bold ${value.style}`}>{value.text} {results.filter(row => !row.imported && row.status === key).length}</span>)}</div>}
           {results.map((item, index) => <article key={item.id} className={`rounded-2xl border bg-white p-3 sm:p-4 space-y-3 ${checked ? statuses[item.status].style.split(' ').at(-1) : 'border-slate-200'}`}>
-            <div className="flex items-center justify-between gap-2"><label className="flex items-center gap-2 text-sm font-black text-slate-700"><input type="checkbox" checked={item.selected !== false} disabled={locked || item.imported} onChange={event => updateRow(item.id, { selected: event.target.checked })} className="accent-indigo-600 w-4 h-4" />第{index + 1}堂{item.imported && <span className="text-emerald-600 text-xs">已添加</span>}</label><div className="flex items-center gap-2">{checked && !item.imported && <span className={`text-xs font-bold rounded-full px-2.5 py-1 border ${statuses[item.status].style}`}>{statuses[item.status].text}</span>}<button type="button" aria-label={`移除第${index + 1}堂候选`} disabled={locked || item.imported} onClick={() => setRows(previous => previous.filter(row => row.id !== item.id))} className="text-slate-400 p-2 rounded-lg hover:text-red-500 hover:bg-red-50 disabled:opacity-30"><Trash2 size={15} /></button></div></div>
+            <div className="flex flex-wrap items-center justify-between gap-2"><label className="flex items-center gap-2 text-sm font-black text-slate-700"><input type="checkbox" checked={item.selected !== false} disabled={locked || item.imported} onChange={event => updateRow(item.id, { selected: event.target.checked })} className="accent-indigo-600 w-4 h-4" />第{index + 1}堂{item.imported && <span className="text-emerald-600 text-xs">已添加</span>}</label><div className="flex flex-wrap items-center gap-2">{!item.imported && item.selected === false && <span className="text-[11px] font-bold rounded-full px-2.5 py-1 border border-amber-200 bg-amber-50 text-amber-800">未选入本次添加</span>}{checked && !item.imported && <span className={`text-xs font-bold rounded-full px-2.5 py-1 border ${statuses[item.status].style}`}>{statuses[item.status].text}</span>}<button type="button" aria-label={`移除第${index + 1}堂候选`} disabled={locked || item.imported} onClick={() => setRows(previous => previous.filter(row => row.id !== item.id))} className="text-slate-400 p-2 rounded-lg hover:text-red-500 hover:bg-red-50 disabled:opacity-30"><Trash2 size={15} /></button></div></div>
             <p className="text-[11px] text-slate-400 whitespace-pre-wrap break-words">原文：{item.source}</p>
             <fieldset disabled={locked || item.imported} className="min-w-0 space-y-2">
               {item.choices?.length > 1 && <label className={label}>选择原文中的一组时间<select aria-label={`第${index + 1}堂时间列`} defaultValue="" onChange={event => { const choice = item.choices[Number(event.target.value)]; if (choice) updateRow(item.id, choice); }} className={field}><option value="" disabled>原文有多组时间，请选择并核对时区</option>{item.choices.map((choice, at) => <option value={at} key={at}>{choice.startTime}—{choice.endTime}</option>)}</select></label>}
@@ -150,7 +158,7 @@ export default function TextScheduleImport({ courses, ready, accounts, tuitionRe
               {item.warnings.length > 0 && <div className="p-3 rounded-xl bg-amber-50 text-amber-800 text-xs space-y-2">{item.warnings.map(warning => <p key={warning}>{warning}</p>)}<label className="flex items-center gap-2 font-bold"><input type="checkbox" checked={item.reviewed} onChange={event => updateRow(item.id, { reviewed: event.target.checked })} className="accent-amber-600" />已核对，按本行编辑结果使用</label></div>}
             </fieldset>
             {item.beijing && <div className="text-xs text-indigo-700 bg-indigo-50 rounded-xl p-3 font-bold">课表北京时间：{item.beijing.date} {item.beijing.startTime}—{item.beijingEnd.date !== item.beijing.date ? `${item.beijingEnd.date} ` : ''}{item.beijingEnd.time} · {hours(item.minutes)}课时</div>}
-            {checked && !item.imported && <><div className="space-y-1">{item.errors.map(message => <p key={message} className="text-xs text-amber-800 flex items-start gap-1.5"><AlertTriangle size={13} className="shrink-0 mt-0.5" />{message}</p>)}</div>{item.conflicts.map((hit, at) => <p key={at} className="p-2.5 rounded-xl bg-rose-50 text-rose-700 text-xs leading-relaxed">{hit.duplicate ? '重复：' : '冲突：'}{hit.title} · {hit.date} {zonedParts(hit.startsAt, BEIJING_ZONE).time}—{zonedParts(hit.endsAt, BEIJING_ZONE).time} · 重叠{hit.overlapMinutes}分钟</p>)}</>}
+            {checked && !item.imported && <><div className="space-y-1">{item.errors.map(message => <p key={message} className="text-xs text-amber-800 flex items-start gap-1.5"><AlertTriangle size={13} className="shrink-0 mt-0.5" />{message}</p>)}</div>{item.conflicts.map((hit, at) => <p key={at} className="p-2.5 rounded-xl bg-rose-50 text-rose-700 text-xs leading-relaxed">{hit.duplicate ? '重复：' : '冲突：'}{hit.title}{hit.kind === 'batch' && hit.candidateSelected === false && '（未选中的候选课）'} · {hit.date} {zonedParts(hit.startsAt, BEIJING_ZONE).time}—{zonedParts(hit.endsAt, BEIJING_ZONE).time} · 重叠{hit.overlapMinutes}分钟</p>)}</>}
           </article>)}
         </section>}
         {notices.length > 0 && <details className="text-xs text-slate-500 rounded-xl border border-slate-200 p-3"><summary className="cursor-pointer font-bold">未作为课程识别的内容（{notices.length}条）</summary><div className="mt-2 space-y-1">{notices.map((notice, index) => <p key={index} className="break-words">{notice}</p>)}</div></details>}
@@ -159,7 +167,7 @@ export default function TextScheduleImport({ courses, ready, accounts, tuitionRe
         {success && <p role="status" className="p-3 rounded-xl bg-emerald-50 text-emerald-700 text-sm font-bold">{success}</p>}
       </div>
       <footer className="shrink-0 bg-white border-t border-slate-200 p-3 sm:px-6 sm:py-4 flex flex-wrap items-center justify-between gap-3">
-        <p className="text-[11px] text-slate-400 flex items-center gap-1.5"><ShieldCheck size={15} />检查不保存；添加不覆盖已有课程。</p>
+        <div className="min-w-0"><p className="text-[11px] text-slate-400 flex items-center gap-1.5"><ShieldCheck size={15} />检查不保存；添加不覆盖已有课程。</p>{!busy && !retry && addDisabledReason && <p id="text-schedule-disabled-reason" aria-live="polite" className="text-xs text-indigo-700 mt-1 leading-relaxed">{addDisabledReason}</p>}</div>
         <div className="flex flex-wrap justify-end gap-2 w-full sm:w-auto"><button type="button" disabled={locked || !rows.length} onClick={check} className="flex-1 sm:flex-none px-4 py-2.5 rounded-xl border border-indigo-200 bg-indigo-50 text-indigo-700 font-black text-sm disabled:opacity-40 flex items-center justify-center gap-1.5"><CheckCheck size={17} />仅检查空档</button><button type="button" disabled={busy || !retry && (!checked || !selectionReady || !profileReady || !ready || accountId && !tuitionReady)} onClick={submit} className="flex-1 sm:flex-none px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-black text-sm disabled:opacity-35 flex items-center justify-center gap-1.5">{busy ? <LoaderCircle className="animate-spin" size={17} /> : <Check size={17} />}{busy ? '核验并保存中…' : retry ? '重试本次添加' : `确认添加${selected.length ? `（${selected.length}堂）` : ''}`}</button></div>
       </footer>
     </section>

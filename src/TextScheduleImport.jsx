@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Check, CheckCheck, FileText, LoaderCircle, ShieldCheck, Trash2, X } from 'lucide-react';
 import { inspectTextSchedule, parseScheduleText } from './textSchedule.js';
-import { BEIJING_ZONE, TIME_ZONES, zonedParts } from './timeZones.js';
+import { BEIJING_ZONE, TIME_ZONES, formatOffset, zoneLabel, zonedParts } from './timeZones.js';
 import { TimePicker } from './TimeZoneAssistant.jsx';
 
 const field = 'w-full min-w-0 rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-sm font-bold text-slate-700 outline-none focus:border-indigo-400 focus:ring-2 focus:ring-indigo-50 disabled:bg-slate-50';
@@ -15,11 +15,51 @@ const statuses = {
 };
 const example = '12月17日 周四 18:00—20:00\n12月20日 周日 18:00—19:30\n12月23日 周三 18:00—19:30\n12月24日 周四 18:00—20:00\n12月27日 周日 18:00—19:30\n12月30日 周三 18:00—19:30\n12月31日 周四 18:00—20:00\n1月3日 周日 18:00—19:30';
 
+function TimeRangeCard({ title, name, start, end, beijing = false }) {
+  const offset = start.offsetMinutes === end.offsetMinutes ? formatOffset(start.offsetMinutes)
+    : `${formatOffset(start.offsetMinutes)} → ${formatOffset(end.offsetMinutes)}`;
+  return <div role="group" aria-label={name} className={`min-w-0 rounded-xl border p-3 ${beijing ? 'border-indigo-100 bg-indigo-50/80 text-indigo-800' : 'border-slate-200 bg-slate-50 text-slate-700'}`}>
+    <div className="flex flex-wrap items-center justify-between gap-1.5"><h4 className="text-xs font-black">{title}</h4><span className="text-[10px] font-bold rounded-md bg-white/80 px-1.5 py-0.5">{offset}</span></div>
+    <dl className="mt-2 grid grid-cols-[2em_minmax(0,1fr)] gap-x-2 gap-y-1.5 text-xs leading-relaxed">
+      <dt className="opacity-60">开始</dt><dd className="min-w-0 font-bold tabular-nums">{start.date} <span className="opacity-60 font-medium">{start.weekday}</span> <span className="whitespace-nowrap">{start.time}</span></dd>
+      <dt className="opacity-60">结束</dt><dd className="min-w-0 font-bold tabular-nums">{end.date} <span className="opacity-60 font-medium">{end.weekday}</span> <span className="whitespace-nowrap">{end.time}</span></dd>
+    </dl>
+  </div>;
+}
+
+function LessonTimeComparison({ item, timeZone, index }) {
+  // A saved lesson keeps its confirmed display even if the remaining draft
+  // changes timezone. This snapshot is UI-only and never enters a course record.
+  const range = item.importedTime || { startsAt: item.startsAt, endsAt: item.endsAt, timeZone };
+  const start = zonedParts(range.startsAt, range.timeZone), end = zonedParts(range.endsAt, range.timeZone);
+  const beijingStart = zonedParts(range.startsAt, BEIJING_ZONE), beijingEnd = zonedParts(range.endsAt, BEIJING_ZONE);
+  if (!start || !end || !beijingStart || !beijingEnd) return null;
+  const dateChanged = start.date !== beijingStart.date || end.date !== beijingEnd.date;
+  return <section role="region" aria-label={`第${index + 1}堂时区对照`} className="space-y-2">
+    <div className="grid sm:grid-cols-2 gap-2.5">
+      <TimeRangeCard title={`原文时间 · ${zoneLabel(range.timeZone)}`} name="原文时区时间" start={start} end={end} />
+      <TimeRangeCard title="课表 · 北京时间" name="北京时间" start={beijingStart} end={beijingEnd} beijing />
+    </div>
+    <p className="flex flex-wrap items-center gap-1.5 text-[11px] leading-relaxed text-indigo-700"><ShieldCheck size={13} aria-hidden="true" />冲突检查与入表均以北京时间为准 · 本节{hours((range.endsAt - range.startsAt) / 60000)}课时{dateChanged && <span className="rounded-md bg-amber-50 border border-amber-100 text-amber-700 px-1.5 py-0.5">换算后日期不同，请核对</span>}</p>
+  </section>;
+}
+
+function ConflictTimeNotice({ hit }) {
+  const start = zonedParts(hit.startsAt, BEIJING_ZONE), end = zonedParts(hit.endsAt, BEIJING_ZONE);
+  if (!start || !end) return null;
+  return <div role="note" aria-label="冲突课程时间" className="p-3 rounded-xl bg-rose-50 text-rose-700 text-xs leading-relaxed space-y-1">
+    <p className="font-bold">{hit.duplicate ? '重复：' : '冲突：'}{hit.title}{hit.kind === 'batch' && hit.candidateSelected === false && '（未选中的候选课）'}</p>
+    <p className="text-[11px] font-bold">北京时间（{formatOffset(start.offsetMinutes)}）</p>
+    <p className="tabular-nums">开始：{start.date} {start.time}<br />结束：{end.date} {end.time}</p>
+    <p>重叠{hit.overlapMinutes}分钟</p>
+  </div>;
+}
+
 export default function TextScheduleImport({ courses, ready, accounts, tuitionReady, onImport, onClose }) {
   const [text, setText] = useState(''), [rows, setRows] = useState([]), [notices, setNotices] = useState([]);
   const [year, setYear] = useState(() => zonedParts(Date.now(), BEIJING_ZONE).date.slice(0, 4));
   const [yearConfirmed, setYearConfirmed] = useState(false), [timeZone, setTimeZone] = useState('');
-  const [parsed, setParsed] = useState({ text: '', year: '' }), [checkedKey, setCheckedKey] = useState('');
+  const [parsed, setParsed] = useState({ text: '', year: '' }), [hasChecked, setHasChecked] = useState(false);
   const [profile, setProfile] = useState({ sourceCourseId: '', title: '', category: '', price: '', notes: '' });
   const [accountId, setAccountId] = useState(''), [error, setError] = useState(''), [success, setSuccess] = useState('');
   const [busy, setBusy] = useState(false), [retry, setRetry] = useState(false);
@@ -35,9 +75,8 @@ export default function TextScheduleImport({ courses, ready, accounts, tuitionRe
   const source = courses.find(course => course.id === profile.sourceCourseId);
   const currentProfile = useMemo(() => ({ ...source, ...profile }), [source, profile]);
   const results = useMemo(() => inspectTextSchedule(rows, { courses, timeZone, yearConfirmed, ready, profile: currentProfile }), [rows, courses, timeZone, yearConfirmed, ready, currentProfile]);
-  const fingerprint = JSON.stringify({ text, year, timeZone, yearConfirmed, profile, accountId, rows: rows.map(row => ({ ...row, selected: undefined, imported: undefined })) });
   const parsedCurrent = text === parsed.text && year === parsed.year;
-  const checked = parsedCurrent && fingerprint === checkedKey && rows.length > 0;
+  const checked = parsedCurrent && hasChecked && rows.length > 0;
   const selected = results.filter(row => row.selected !== false && !row.imported);
   const excluded = results.filter(row => row.selected === false && !row.imported);
   const selectionReady = selected.length > 0 && selected.every(row => row.status === 'free');
@@ -78,13 +117,13 @@ export default function TextScheduleImport({ courses, ready, accounts, tuitionRe
     try {
       const result = parseScheduleText(text, { year: Number(year) });
       setRows(result.rows.map(row => ({ ...row, recordId: `text-${crypto.randomUUID()}` })));
-      setNotices(result.notices); setParsed({ text, year }); setCheckedKey(''); setSuccess(''); setError(result.rows.length ? '' : '未识别到日期和时间，请参考示例，每行填写一堂课。');
+      setNotices(result.notices); setParsed({ text, year }); setHasChecked(false); setSuccess(''); setError(result.rows.length ? '' : '未识别到日期和时间，请参考示例，每行填写一堂课。');
     } catch (failure) { setError(failure.message); }
   };
   const check = () => {
     setError('');
     if (!parsedCurrent || !rows.length) { setError('请先识别当前文字，再检查空档。'); return; }
-    setCheckedKey(fingerprint); setSuccess('');
+    setHasChecked(true); setSuccess('');
   };
   const selectProfile = id => {
     const course = courses.find(item => item.id === id);
@@ -105,15 +144,16 @@ export default function TextScheduleImport({ courses, ready, accounts, tuitionRe
       const result = await onImport(command);
       if (!mounted.current) return;
       const ids = new Set(command.rows.filter(row => row.selected !== false).map(row => row.recordId));
-      setRows(previous => previous.map(row => ids.has(row.recordId) ? { ...row, imported: true, selected: false } : row));
+      const confirmedTimes = new Map(results.map(row => [row.recordId, { startsAt: row.startsAt, endsAt: row.endsAt, timeZone: command.timeZone }]));
+      setRows(previous => previous.map(row => ids.has(row.recordId) ? { ...row, imported: true, importedTime: confirmedTimes.get(row.recordId), selected: false } : row));
       retryRef.current = null; setRetry(false);
       setSuccess(`已确认 ${result.count} 堂课程：新增 ${result.added} 堂${result.alreadySaved ? `，此前已保存 ${result.alreadySaved} 堂，未重复添加` : ''}。可关闭查看课表。`);
     } catch (failure) {
       if (mounted.current) {
         const uncertain = Boolean(failure.textImportUncertain);
-        if (!uncertain) { retryRef.current = null; setCheckedKey(''); }
+        if (!uncertain) retryRef.current = null;
         setRetry(uncertain);
-        setError(uncertain ? `添加尚未确认：${failure.message}。原文与编号已保留，重试不会覆盖或重复添加已确认的课程。` : `未添加：${failure.message} 请核对后重新检查。`);
+        setError(uncertain ? `添加尚未确认：${failure.message}。原文与编号已保留，重试不会覆盖或重复添加已确认的课程。` : `未添加：${failure.message} 请核对后再试；检查结果会随修改自动更新。`);
       }
     } finally { busyRef.current = false; if (mounted.current) setBusy(false); }
   };
@@ -146,19 +186,21 @@ export default function TextScheduleImport({ courses, ready, accounts, tuitionRe
         {rows.length > 0 && <section className="space-y-3" aria-label="识别结果">
           <div className="flex flex-wrap items-center justify-between gap-2"><div><h3 className="font-black text-slate-800 text-sm">③ 核对每堂课</h3><p className="text-xs text-slate-500 mt-1">{rows.length}堂识别结果 · {selected.length}堂已勾选{excluded.length > 0 && ` · ${excluded.length}堂未选入`}{checked && ` · 共${hours(selected.reduce((sum, row) => sum + (row.minutes || 0), 0))}课时`}</p></div><button type="button" disabled={!checked || locked} onClick={() => setRows(previous => previous.map(row => ({ ...row, selected: !row.imported && results.find(item => item.id === row.id)?.status === 'free' })))} className="px-3 py-2 rounded-xl text-xs font-bold border border-emerald-100 text-emerald-700 bg-emerald-50 disabled:opacity-40">只选可安排</button></div>
           <p className="text-xs leading-relaxed text-slate-500">全部课程都会保留显示；“只选可安排”只改变勾选，不隐藏冲突课程。未选入的课程不会保存，可调整时间后重新检查。</p>
-          {!checked && <p className="text-xs p-3 rounded-xl bg-indigo-50 text-indigo-700">核对或修改后，点击底部“仅检查空档”。此步骤不会保存课程。</p>}
+          {!checked && <p className="text-xs p-3 rounded-xl bg-indigo-50 text-indigo-700">首次核对后，点击底部“仅检查空档”；之后删除或修改候选课程会自动更新结果。此步骤不会保存课程。</p>}
+          {checked && <p className="text-xs text-indigo-700 bg-indigo-50 rounded-xl p-3">自动检查已开启：删除、勾选、修改时间或时区，以及已同步的课表变化都会自动更新结果，无需再次点击。冲突统一按北京时间判断。</p>}
           {checked && <div aria-live="polite" className="flex flex-wrap gap-2">{Object.entries(statuses).map(([key, value]) => <span key={key} className={`px-3 py-1.5 rounded-full border text-xs font-bold ${value.style}`}>{value.text} {results.filter(row => !row.imported && row.status === key).length}</span>)}</div>}
           {results.map((item, index) => <article key={item.id} className={`rounded-2xl border bg-white p-3 sm:p-4 space-y-3 ${checked ? statuses[item.status].style.split(' ').at(-1) : 'border-slate-200'}`}>
             <div className="flex flex-wrap items-center justify-between gap-2"><label className="flex items-center gap-2 text-sm font-black text-slate-700"><input type="checkbox" checked={item.selected !== false} disabled={locked || item.imported} onChange={event => updateRow(item.id, { selected: event.target.checked })} className="accent-indigo-600 w-4 h-4" />第{index + 1}堂{item.imported && <span className="text-emerald-600 text-xs">已添加</span>}</label><div className="flex flex-wrap items-center gap-2">{!item.imported && item.selected === false && <span className="text-[11px] font-bold rounded-full px-2.5 py-1 border border-amber-200 bg-amber-50 text-amber-800">未选入本次添加</span>}{checked && !item.imported && <span className={`text-xs font-bold rounded-full px-2.5 py-1 border ${statuses[item.status].style}`}>{statuses[item.status].text}</span>}<button type="button" aria-label={`移除第${index + 1}堂候选`} disabled={locked || item.imported} onClick={() => setRows(previous => previous.filter(row => row.id !== item.id))} className="text-slate-400 p-2 rounded-lg hover:text-red-500 hover:bg-red-50 disabled:opacity-30"><Trash2 size={15} /></button></div></div>
             <p className="text-[11px] text-slate-400 whitespace-pre-wrap break-words">原文：{item.source}</p>
-            <fieldset disabled={locked || item.imported} className="min-w-0 space-y-2">
+            <fieldset aria-label={`第${index + 1}堂原文日期与时间`} disabled={locked || item.imported} className="min-w-0 space-y-2">
+              <p className="text-[11px] font-bold text-slate-500">填写原文时区的日期与时间 · {zoneLabel(item.importedTime?.timeZone || timeZone) || '请先选择原文时区'}</p>
               {item.choices?.length > 1 && <label className={label}>选择原文中的一组时间<select aria-label={`第${index + 1}堂时间列`} defaultValue="" onChange={event => { const choice = item.choices[Number(event.target.value)]; if (choice) updateRow(item.id, choice); }} className={field}><option value="" disabled>原文有多组时间，请选择并核对时区</option>{item.choices.map((choice, at) => <option value={at} key={at}>{choice.startTime}—{choice.endTime}</option>)}</select></label>}
-              <div className="grid sm:grid-cols-3 gap-3"><label className={label}>上课日期<input aria-label={`第${index + 1}堂日期`} type="date" value={item.date} onChange={event => updateRow(item.id, { date: event.target.value, yearMissing: false })} className={field} /></label><TimePicker label={`第${index + 1}堂开始时间`} value={item.startTime} onChange={value => updateRow(item.id, { startTime: value })} /><TimePicker label={`第${index + 1}堂结束时间`} value={item.endTime} onChange={value => updateRow(item.id, { endTime: value })} /></div>
-              <label className="inline-flex items-center gap-2 text-xs text-slate-500"><input type="checkbox" checked={item.overnight} onChange={event => updateRow(item.id, { overnight: event.target.checked })} className="accent-indigo-600" />结束于次日（跨日课程才勾选）</label>
+              <div className="grid sm:grid-cols-3 gap-3"><label className={label}>上课日期（原文时区）<input aria-label={`第${index + 1}堂日期`} type="date" value={item.date} onChange={event => updateRow(item.id, { date: event.target.value, yearMissing: false })} className={field} /></label><TimePicker label={`第${index + 1}堂开始时间`} value={item.startTime} onChange={value => updateRow(item.id, { startTime: value })} /><TimePicker label={`第${index + 1}堂结束时间`} value={item.endTime} onChange={value => updateRow(item.id, { endTime: value })} /></div>
+              <label className="inline-flex items-center gap-2 text-xs text-slate-500"><input type="checkbox" checked={item.overnight} onChange={event => updateRow(item.id, { overnight: event.target.checked })} className="accent-indigo-600" />结束于原文时区的次日（跨日课程才勾选）</label>
               {item.warnings.length > 0 && <div className="p-3 rounded-xl bg-amber-50 text-amber-800 text-xs space-y-2">{item.warnings.map(warning => <p key={warning}>{warning}</p>)}<label className="flex items-center gap-2 font-bold"><input type="checkbox" checked={item.reviewed} onChange={event => updateRow(item.id, { reviewed: event.target.checked })} className="accent-amber-600" />已核对，按本行编辑结果使用</label></div>}
             </fieldset>
-            {item.beijing && <div className="text-xs text-indigo-700 bg-indigo-50 rounded-xl p-3 font-bold">课表北京时间：{item.beijing.date} {item.beijing.startTime}—{item.beijingEnd.date !== item.beijing.date ? `${item.beijingEnd.date} ` : ''}{item.beijingEnd.time} · {hours(item.minutes)}课时</div>}
-            {checked && !item.imported && <><div className="space-y-1">{item.errors.map(message => <p key={message} className="text-xs text-amber-800 flex items-start gap-1.5"><AlertTriangle size={13} className="shrink-0 mt-0.5" />{message}</p>)}</div>{item.conflicts.map((hit, at) => <p key={at} className="p-2.5 rounded-xl bg-rose-50 text-rose-700 text-xs leading-relaxed">{hit.duplicate ? '重复：' : '冲突：'}{hit.title}{hit.kind === 'batch' && hit.candidateSelected === false && '（未选中的候选课）'} · {hit.date} {zonedParts(hit.startsAt, BEIJING_ZONE).time}—{zonedParts(hit.endsAt, BEIJING_ZONE).time} · 重叠{hit.overlapMinutes}分钟</p>)}</>}
+            <LessonTimeComparison item={item} timeZone={timeZone} index={index} />
+            {checked && !item.imported && <><div className="space-y-1">{item.errors.map(message => <p key={message} className="text-xs text-amber-800 flex items-start gap-1.5"><AlertTriangle size={13} className="shrink-0 mt-0.5" />{message}</p>)}</div>{item.conflicts.map((hit, at) => <ConflictTimeNotice key={at} hit={hit} />)}</>}
           </article>)}
         </section>}
         {notices.length > 0 && <details className="text-xs text-slate-500 rounded-xl border border-slate-200 p-3"><summary className="cursor-pointer font-bold">未作为课程识别的内容（{notices.length}条）</summary><div className="mt-2 space-y-1">{notices.map((notice, index) => <p key={index} className="break-words">{notice}</p>)}</div></details>}

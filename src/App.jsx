@@ -23,7 +23,8 @@ import { BEIJING_ZONE, occurrenceDate, convertBeijingLesson, beijingPlacement } 
 import { Calendar, ChevronLeft, ChevronRight, ChevronDown, Plus, X, Clock, AlertCircle, Download, RefreshCw, Cloud, Copy, FileSpreadsheet, BarChart3, Globe2, Layers, Settings2, Undo, Database, AlignLeft, Sparkles, Bot, Maximize2, Minimize2, LogOut, Lock, Mail } from 'lucide-react';
 import { initializeApp } from 'firebase/app';
 import { getAuth, signInWithCustomToken, signInAnonymously, onAuthStateChanged, signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut } from 'firebase/auth';
-import { getFirestore, collection, doc, setDoc, onSnapshot, writeBatch, getDocs, getDoc, getDocFromServer } from 'firebase/firestore';
+import { arrayUnion, arrayRemove, getFirestore, collection, doc, setDoc, onSnapshot, writeBatch, getDocs, getDoc, getDocFromServer } from 'firebase/firestore';
+import { studentArchive, studentNameLists } from './studentArchive.js';
 
 // ============================================================================
 // ⚠️ 独立网站部署必填配置 (如果您要将其部署到自己的服务器/IP上)
@@ -640,7 +641,25 @@ export default function App() {
   const [lessonSettingsDraft, setLessonSettingsDraft] = useState({ enabled: false, lessonNumber: 1 });
   const [lessonSettingsStatus, setLessonSettingsStatus] = useState('');
   const [isNameManagerOpen, setIsNameManagerOpen] = useState(false);
-  const [deleteConfirmTitle, setDeleteConfirmTitle] = useState(null);
+  const [showArchived, setShowArchived] = useState(false);
+  const [archiveState, setArchiveState] = useState(null);
+  const [archiveError, setArchiveError] = useState('');
+  const uid = user?.uid;
+  const archive = useMemo(() => uid ? studentArchive(db, FIXED_APP_ID, uid,
+    { doc, onSnapshot, setDoc, arrayUnion, arrayRemove }) : null, [uid]);
+  useEffect(() => {
+    if (!archive) return;
+    let active = true;
+    const stop = archive.listen(
+      names => { if (active) setArchiveState({ archive, names }); },
+      () => { if (active) setArchiveState({ archive, failed: true }); },
+    );
+    return () => { active = false; stop(); };
+  }, [archive]);
+  const archiveReady = archiveState?.archive === archive && Boolean(archiveState?.names);
+  const archivedNames = archiveReady ? archiveState.names : [];
+  const { active: activeNames, suggestions } = studentNameLists(courses, archivedNames, formData.title);
+  const managedNames = showArchived ? archivedNames : activeNames;
   const [isTitleDropdownOpen, setIsTitleDropdownOpen] = useState(false); 
   const [restoreError, setRestoreError] = useState("");
   const [editingNameState, setEditingNameState] = useState({ oldName: null, newName: '' });
@@ -1076,7 +1095,7 @@ export default function App() {
     if (!canEdit || saveInFlightRef.current) { setRestoreError('请先等待课表读取或当前操作完成。'); return; }
     setCourseDateError('');
     setIsTuitionBindingOpen(false);
-    setIsNameManagerOpen(false); setIsTitleDropdownOpen(false); setDeleteConfirmTitle(null);
+    setIsNameManagerOpen(false); setIsTitleDropdownOpen(false); setShowArchived(false); setArchiveError('');
     let draft;
     if (course) {
       let dur = timeToMinutes(course.endTime) - timeToMinutes(course.startTime); if (dur < 0) dur += 1440;
@@ -1088,7 +1107,7 @@ export default function App() {
     latestDraftRef.current = initialDraftRef.current;
     setFormData(draft);
     setIsModalOpen(true);
-  }, [canEdit, setRestoreError, setCourseDateError, setIsTuitionBindingOpen, setIsNameManagerOpen, setIsTitleDropdownOpen, setDeleteConfirmTitle, setEditingCourseId, setFormData, setIsModalOpen]);
+  }, [canEdit, setRestoreError, setCourseDateError, setIsTuitionBindingOpen, setIsNameManagerOpen, setIsTitleDropdownOpen,  setEditingCourseId, setFormData, setIsModalOpen]);
 
   const handleCourseMouseDown = (e, course) => {
     if (!canEdit || syncing || saveInFlightRef.current || (touchStartRef.current && e.timeStamp - touchStartRef.current.at < 600)) return;
@@ -1615,16 +1634,15 @@ export default function App() {
     }
   };
 
-  const handleBatchDeleteName = async (event) => {
-    const name = event.currentTarget.dataset.courseName;
-    if (!user || !canEdit || syncing || saveInFlightRef.current) return;
-    if (deleteConfirmTitle !== name) { setDeleteConfirmTitle(name); return; }
-    saveInFlightRef.current = true; setSyncing(true);
+  const changeArchive = async (name, hide) => {
+    if (!archiveReady || !canEdit || syncing || saveInFlightRef.current) return;
+    if (hide && !window.confirm(`归档“${name}”？仅从排课候选名单隐藏，历史记录和未来排课均保留。可在“已归档”中恢复。`)) return;
+    setArchiveError('');
     try {
-      const batch = courseWriteBatch();
-      courses.filter(course => course.title === name).forEach(course => batch.delete(doc(db, 'artifacts', FIXED_APP_ID, 'users', user.uid, 'courses', course.id)));
-      await batch.commit(); setDeleteConfirmTitle(null);
-    } catch (e) { setRestoreError(`批量删除未完成：${e.message}`); } finally { saveInFlightRef.current = false; setSyncing(false); }
+      await archive.setArchived(name, hide);
+    } catch {
+      if (activeUserIdRef.current === uid) setArchiveError('名单未能保存，请检查连接和权限后重试。');
+    }
   };
 
   const handleBatchEditName = async (event) => {
@@ -1636,6 +1654,7 @@ export default function App() {
     const oldName = event.currentTarget.dataset.courseName, newName = editingNameState.newName;
     if (!user || !canEdit || syncing || saveInFlightRef.current) return;
     const finalNewName = newName.trim(); if (!finalNewName || oldName === finalNewName) { setEditingNameState({ oldName: null, newName: '' }); return; }
+    if (archivedNames.includes(finalNewName)) { setArchiveError('请先恢复已归档的同名学员，再改名。'); return; }
     saveInFlightRef.current = true; setSyncing(true);
     try {
       const batch = courseWriteBatch();
@@ -2288,7 +2307,7 @@ export default function App() {
               <div className="space-y-2">
                 <div className="flex justify-between items-center text-[15px] font-black text-slate-700">
                   <span>课程名称</span>
-                  <button onClick={() => setIsNameManagerOpen(!isNameManagerOpen)} className={`text-[15px] font-black flex items-center gap-1.5 transition-colors px-2.5 py-1 rounded-xl ${isNameManagerOpen ? 'bg-indigo-100 text-indigo-700' : 'text-indigo-500 hover:bg-slate-100'}`}>
+                  <button type="button" onClick={() => { setShowArchived(false); setArchiveError(''); setIsNameManagerOpen(!isNameManagerOpen); }} className={`text-[15px] font-black flex items-center gap-1.5 transition-colors px-2.5 py-1 rounded-xl ${isNameManagerOpen ? 'bg-indigo-100 text-indigo-700' : 'text-indigo-500 hover:bg-slate-100'}`}>
                     <Settings2 size={16}/> {isNameManagerOpen ? '收起设置' : '学员设置'}
                   </button>
                 </div>
@@ -2310,8 +2329,8 @@ export default function App() {
                   />
                   {isTitleDropdownOpen && !isNameManagerOpen && (
                     <div className="absolute top-full mt-2 left-0 right-0 bg-white border border-slate-200 rounded-2xl shadow-2xl z-[70] overflow-hidden max-h-48 overflow-y-auto">
-                      {Array.from(new Set(courses.map(c=>c.title))).filter(n=>n && n.toLowerCase().includes(formData.title.toLowerCase())).length > 0 ? (
-                        Array.from(new Set(courses.map(c=>c.title))).filter(n=>n && n.toLowerCase().includes(formData.title.toLowerCase())).map((name, i) => (
+                    {suggestions.length > 0 ? (
+                      suggestions.map((name, i) => (
                           <div
                             key={i}
                             onClick={() => {
@@ -2353,12 +2372,23 @@ export default function App() {
                   
                   {isNameManagerOpen && (
                     <div className="absolute top-full mt-2 left-0 right-0 bg-white border border-slate-200 rounded-2xl shadow-2xl z-[70] overflow-hidden animate-in slide-in-from-top-2">
-                      <div className="p-3 bg-slate-50 border-b border-slate-200 text-[13px] font-black text-slate-500">已保存的学员名称（课时设置请在备注栏右侧操作）</div>
+                    <div className="p-3 bg-slate-50 border-b border-slate-200 text-xs font-bold text-slate-600">
+                      {[false, true].map(hidden => (
+                        <button type="button" key={String(hidden)} aria-pressed={showArchived === hidden}
+                          className={showArchived === hidden ? 'px-3 py-2 rounded-lg bg-indigo-600 text-white' : 'px-3 py-2'}
+                          onClick={() => { setShowArchived(hidden); setEditingNameState({ oldName: null, newName: '' }); setArchiveError(''); }}>
+                          {hidden ? '已归档' : '在用学员'}
+                        </button>
+                      ))}
+                      <p className="mt-2">归档只隐藏候选名称，保留历史记录和未来排课。</p>
+                      {!archiveReady && <p role="status">{archiveState?.archive === archive && archiveState?.failed ? '归档名单读取失败，请检查权限。' : '正在加载归档名单…'}</p>}
+                      {archiveError && <p role="alert" className="text-red-600">{archiveError}</p>}
+                    </div>
                       <div className="max-h-[220px] overflow-y-auto">
-                        {Array.from(new Set(courses.map(c=>c.title))).filter(n=>n).length > 0 ? (
-                          Array.from(new Set(courses.map(c=>c.title))).filter(n=>n).map((name, i) => (
-                            <div key={i} className="px-4 py-2.5 flex justify-between items-center group hover:bg-slate-50 transition-colors border-b border-slate-100 last:border-b-0">
-                              {editingNameState.oldName === name ? (
+                    {managedNames.length > 0 ? (
+                      managedNames.map(name => (
+                            <div key={name} className="px-4 py-2.5 flex justify-between items-center group hover:bg-slate-50 transition-colors border-b border-slate-100 last:border-b-0">
+                              {!showArchived && editingNameState.oldName === name ? (
                                 <div className="flex items-center gap-2 w-full">
                                   <input
                                     type="text"
@@ -2378,15 +2408,19 @@ export default function App() {
                                 <>
                                   <span className="font-bold text-slate-700 text-[15px] truncate pr-2 flex-1 min-w-[100px]">{String(name)}</span>
                                   <div className="flex gap-1.5 shrink-0 opacity-100 transition-opacity items-center">
-                                    <button onClick={() => setEditingNameState({oldName: name, newName: name})} className="px-3 py-1.5 rounded-xl text-[12px] font-black bg-slate-100 text-slate-500 hover:text-indigo-600 hover:bg-indigo-50 transition-all">改名</button>
-                                    <button data-course-name={name} onClick={handleBatchDeleteName} className={`px-3 py-1.5 rounded-xl text-[12px] font-black transition-all ${deleteConfirmTitle===name ? 'bg-red-500 text-white animate-pulse shadow-sm':'bg-slate-100 text-slate-400 hover:text-red-500 hover:bg-red-50'}`}>{deleteConfirmTitle===name ? '确认移除?' : '移除'}</button>
+                                    {!showArchived && <button type="button" onClick={() => setEditingNameState({oldName: name, newName: name})} className="px-3 py-1.5 rounded-xl text-[12px] font-black bg-slate-100 text-slate-500 hover:text-indigo-600 hover:bg-indigo-50 transition-all">改名</button>}
+                              <button type="button" disabled={!archiveReady || syncing || !canEdit}
+                                onClick={() => changeArchive(name, !showArchived)}
+                                className="px-3 py-1.5 rounded-xl text-xs font-bold bg-indigo-50 text-indigo-700 disabled:opacity-40">
+                                {showArchived ? '恢复' : '归档'}
+                              </button>
                                   </div>
                                 </>
                               )}
                             </div>
                           ))
                         ) : (
-                          <div className="p-4 text-center text-slate-400 text-xs font-bold">暂无历史名称</div>
+                          <div className="p-4 text-center text-slate-400 text-xs font-bold">{showArchived ? '暂无已归档学员' : '暂无在用学员'}</div>
                         )}
                       </div>
                     </div>

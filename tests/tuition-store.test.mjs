@@ -60,7 +60,7 @@ test('undo of a previously unbound copy refuses a binding added later by another
   assert.deepEqual(f.records.get(ref('copy')), copy);
 });
 
-test('consecutive scoped undos restore package-only edits without rewinding versions', async () => {
+test('consecutive undos and redos restore package-only edits without rewinding versions', async () => {
   const f = fixture(), root = 'artifacts/stable-schedule-private-v999/users/A/';
   const ref = id => root + 'courses/' + id;
   const course = { id: 'c', title: 'Fixture', category: 'A' };
@@ -76,11 +76,22 @@ test('consecutive scoped undos restore package-only edits without rewinding vers
     batch.set(ref('c'), course); batch.bindCourse('c', '2026-11-02|09:00', account.id); await batch.commit();
   }
   assert.equal(receipts[0].courseChanges.length, 0);
+  const redos = [];
   for (const receipt of receipts.reverse()) {
-    const undo = make(); stageCourseUndo(undo, receipt, [course], bindings(), ref); await undo.commit();
+    const undo = make(result => redos.push(result)); stageCourseUndo(undo, receipt, [course], bindings(), ref); await undo.commit();
   }
   assert.equal(f.records.get(bindingPath).version, 4);
   assert.deepEqual(f.records.get(bindingPath).segments, []);
+  for (const receipt of redos.reverse()) {
+    const failed = make(() => assert.fail('failed redo must not advance history'));
+    stageCourseUndo(failed, receipt, [course], bindings(), ref);
+    f.setFail(true);
+    await assert.rejects(failed.commit(), /offline/);
+    f.setFail(false);
+    const redo = make(); stageCourseUndo(redo, receipt, [course], bindings(), ref); await redo.commit();
+  }
+  assert.equal(f.records.get(bindingPath).version, 6);
+  assert.deepEqual(f.records.get(bindingPath).segments, receipts[0].bindingReceipts[0].after.segments);
   assert.deepEqual(f.records.get(ref('c')), course);
 });
 test('course-only recovery cannot change or remove an active package-bound lesson', async () => {

@@ -20,7 +20,8 @@ import TimeZoneConverter, { CourseTimeZonePanel, CourseTimeZoneBadge, TimePicker
 import { courseDateSelection } from './courseDate.js';
 import { studentTimeZoneDefault } from './studentDefaults.js';
 import { BEIJING_ZONE, occurrenceDate, convertBeijingLesson, beijingPlacement } from './timeZones.js';
-import { Calendar, ChevronLeft, ChevronRight, ChevronDown, Plus, X, Clock, AlertCircle, Download, RefreshCw, Cloud, Copy, FileSpreadsheet, BarChart3, Globe2, Layers, Settings2, Undo, Database, AlignLeft, Sparkles, Bot, Maximize2, Minimize2, LogOut, Lock, Mail } from 'lucide-react';
+import { Calendar, ChevronLeft, ChevronRight, ChevronDown, Plus, X, Clock, AlertCircle, Download, RefreshCw, Cloud, Copy, FileSpreadsheet, BarChart3, Globe2, Layers, Settings2, Undo, Redo, Database, AlignLeft, Sparkles, Bot, Maximize2, Minimize2, LogOut, Lock, Mail } from 'lucide-react';
+import { advanceHistory, historyShortcut } from './scheduleHistory.js';
 import { initializeApp } from 'firebase/app';
 import { getAuth, signInWithCustomToken, signInAnonymously, onAuthStateChanged, signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut } from 'firebase/auth';
 import { arrayUnion, arrayRemove, getFirestore, collection, doc, setDoc, onSnapshot, writeBatch, getDocs, getDoc, getDocFromServer } from 'firebase/firestore';
@@ -677,7 +678,7 @@ export default function App() {
   const [isBackupModalOpen, setIsBackupModalOpen] = useState(false);
   const [backupText, setBackupText] = useState("");
   const [backupStatus, setBackupStatus] = useState("");
-  const [undoStack, setUndoStack] = useState([]);
+  const [scheduleHistory, setScheduleHistory] = useState({ undo: [], redo: [] });
   const [isSavingTemplate, setIsSavingTemplate] = useState(false);
 
   const [isAIModalOpen, setIsAIModalOpen] = useState(false);
@@ -760,7 +761,7 @@ export default function App() {
           if (!active) return;
           if (activeUserIdRef.current !== (u?.uid || null)) {
             activeUserIdRef.current = u?.uid || null;
-            setUndoStack([]); setBackupText(''); setBackupStatus('');
+            setScheduleHistory({ undo: [], redo: [] }); setBackupText(''); setBackupStatus('');
             setIsModalOpen(false); setEditingCourseId(null);
             setFormData({ title: '', colIndex: 0, startTime: '10:00', duration: 60, value: 0, recurrence: 'temp', excludedWeeks: [], tag: 'P', notes: '' });
             setIsBackupModalOpen(false); setIsLessonSettingsModalOpen(false);
@@ -1013,7 +1014,7 @@ export default function App() {
   }, [isExportModalOpen, exportRange, exportCourseFilter, courses, statisticsCourses, statisticsNow, getCourseDisplayInfo]);
 
   const applyCourseBindings = tuition.applyCourseBindings;
-  const courseWriteBatch = useCallback((recordUndo = true) => {
+  const courseWriteBatch = useCallback((direction = 'edit') => {
     return createCourseWriteBatch({ db, appId: FIXED_APP_ID, userId: user.uid, isCurrentUser: () => activeUserIdRef.current === user.uid, beforeCourses: courses, tuitionState: tuition.state, normalizeCourse,
       confirmImpact: plan => {
         const nextBindings = [...tuition.state.bindings.filter(row => !plan.bindingChanges.some(change => change.id === row.id)), ...plan.bindingChanges.map(change => change.data)];
@@ -1026,9 +1027,7 @@ export default function App() {
         return window.confirm(`此操作会重新核算相关课包，并保留操作记录：\n${lines.join('\n')}\n确认继续？`);
       },
       onApplied: ({ courseChanges, bindingReceipts, bindingGuards }) => {
-        if (recordUndo && (courseChanges.length || bindingReceipts.length)) {
-          setUndoStack(previous => [...previous, { courseChanges, bindingReceipts, bindingGuards }]);
-        }
+        setScheduleHistory(previous => advanceHistory(previous, { courseChanges, bindingReceipts, bindingGuards }, direction));
         applyCourseBindings(user.uid, bindingReceipts);
         if (!courseChanges.length) return;
         try {
@@ -1078,18 +1077,35 @@ export default function App() {
     return bindingAccountAt(tuition.state.bindings.find(row => row.courseId === editingCourseId), `${occurrenceDate(viewWeekId, Number(original.colIndex))}|${original.startTime}`) || '';
   };
 
-  const handleUndo = async () => {
-    if (!canEdit || syncing || saveInFlightRef.current) return;
-    if (undoStack.length === 0 || !user) return;
+  const applyHistory = useCallback(async direction => {
+    const entry = scheduleHistory[direction].at(-1);
+    if (!entry || !user || !canEdit || syncing || saveInFlightRef.current || activeUserIdRef.current !== user.uid) return;
     saveInFlightRef.current = true; setRestoreError(''); setSyncing(true);
     try {
-      const entry = undoStack[undoStack.length - 1];
-      const batch = courseWriteBatch(false);
+      const batch = courseWriteBatch(direction);
       stageCourseUndo(batch, entry, courseRowsRef.current, tuition.state.bindings, id => doc(getCoursesRef(user.uid), id));
       await batch.commit();
-      if (activeUserIdRef.current === user.uid) setUndoStack(prev => prev.at(-1) === entry ? prev.slice(0, -1) : prev);
-    } catch (e) { console.error(e); setRestoreError(`撤销未完成：${e.message}`); } finally { saveInFlightRef.current = false; setSyncing(false); }
-  };
+    } catch (error) {
+      const action = direction === 'undo' ? '撤销' : '重做';
+      if (activeUserIdRef.current === user.uid) setRestoreError(`${action}未完成：${error.message.replace('无法安全撤销', '无法安全' + action)}`);
+    } finally {
+      saveInFlightRef.current = false; setSyncing(false);
+    }
+  }, [scheduleHistory, user, canEdit, syncing, courseWriteBatch, tuition.state.bindings]);
+
+  const historyBlocked = Boolean(isModalOpen || isStatisticsOpen || isReportsOpen || isTuitionOpen ||
+    isTextScheduleOpen || isExportModalOpen || isBackupModalOpen || isAIModalOpen || dragInfo || moveConfirmInfo);
+  useEffect(() => {
+    if (historyBlocked || !canEdit) return;
+    const onKey = event => {
+      const direction = historyShortcut(event);
+      if (!direction || !scheduleHistory[direction].length || document.querySelector('[aria-modal="true"], dialog[open]')) return;
+      event.preventDefault();
+      applyHistory(direction);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [historyBlocked, canEdit, scheduleHistory, applyHistory]);
 
   const openModal = useCallback((course = null, colIdx = 0, defaultStartTime = '10:00') => {
     if (!canEdit || saveInFlightRef.current) { setRestoreError('请先等待课表读取或当前操作完成。'); return; }
@@ -1868,9 +1884,24 @@ export default function App() {
       {compactSchedule && restoreError && <p role="alert" className="mt-2 text-xs text-red-700">{restoreError}</p>}
     </details>
   );
-  const undoButton = <button type="button" onClick={handleUndo} disabled={!undoStack.length || syncing || !canEdit}
-    className={`shrink-0 inline-flex items-center gap-1.5 h-11 md:h-auto px-2.5 md:px-3 md:py-2 rounded-xl border text-xs font-bold text-slate-600 bg-white hover:bg-indigo-50 disabled:opacity-40 disabled:cursor-not-allowed ${compactSchedule ? 'ml-auto' : ''}`}
-    title="只撤销上一次课表操作"><Undo size={16} />撤销</button>;
+  const historyButtons = (
+    <div role="group" aria-label="课表操作" className={`inline-flex shrink-0 gap-1 ${compactSchedule ? 'ml-auto' : ''}`}>
+      {['undo', 'redo'].map(direction => {
+        const undo = direction === 'undo';
+        const Icon = undo ? Undo : Redo;
+        const label = undo ? '撤销' : '重做';
+        return (
+          <button type="button" key={direction} onClick={() => applyHistory(direction)}
+            disabled={!scheduleHistory[direction].length || syncing || !canEdit}
+            title={label + (undo ? ' (⌘Z / Ctrl+Z)' : ' (⌘⇧Z / Ctrl+Shift+Z)')}
+            aria-label={label}
+            className="inline-flex items-center justify-center gap-1.5 h-11 md:h-auto px-2 md:px-3 md:py-2 rounded-xl border text-xs font-bold text-slate-600 bg-white hover:bg-indigo-50 disabled:opacity-40 disabled:cursor-not-allowed">
+            <Icon size={16} /><span className={compactSchedule ? 'sr-only sm:not-sr-only' : ''}>{label}</span>
+          </button>
+        );
+      })}
+    </div>
+  );
   // --- 主界面 ---
   return (
     <div ref={appContainerRef} className={`flex flex-col text-slate-800 font-sans text-[13px] transition-all duration-300 ${isCssFullscreen ? 'fixed inset-0 z-[9999] w-screen h-screen m-0 p-0 overflow-hidden bg-white' : 'h-[100dvh] bg-white'}`}>
@@ -1931,7 +1962,7 @@ export default function App() {
                 </h1>
                 {!compactSchedule && scheduleSummary}
               </div>
-              {compactSchedule && undoButton}
+              {compactSchedule && historyButtons}
             </div>
 
             <div className="w-full md:w-auto flex flex-wrap items-center gap-1.5 md:gap-3">
@@ -1950,7 +1981,7 @@ export default function App() {
               </div>}
               <button type="button" disabled={syncing} onClick={() => setIsTextScheduleOpen(true)} className="h-11 md:h-auto px-2.5 md:px-3 md:py-2.5 rounded-xl border border-sky-200 bg-sky-50 text-sky-700 text-xs md:text-sm font-bold hover:bg-sky-100 disabled:opacity-40">文字排课</button>
               <button type="button" disabled={!canEdit || syncing} onClick={() => { setHideEmptyOverlay(true); openModal(); }} className="h-11 md:h-auto flex-1 md:flex-none justify-center bg-indigo-600 text-white px-2.5 md:px-4 md:py-2.5 rounded-xl text-xs md:text-sm font-black shadow-sm hover:bg-indigo-700 disabled:opacity-40 flex items-center gap-1 whitespace-nowrap"><Plus size={17} />新增排课</button>
-              {!compactSchedule && undoButton}
+              {!compactSchedule && historyButtons}
               <ScheduleActions compact={compactSchedule}>
               {compactSchedule && <div className="w-full rounded-2xl border border-indigo-100 bg-indigo-50/50 p-3 mb-1">{scheduleSummary}</div>}
               <button onClick={toggleFullscreen} className="inline-flex items-center gap-1.5 px-3 py-2.5 bg-white text-slate-600 border border-slate-200 rounded-lg text-sm font-bold shadow-sm hover:bg-slate-50 transition-all" title="全屏显示网页">

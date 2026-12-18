@@ -75,9 +75,10 @@ test('account change clears undo history, editor and backup drafts', () => {
   for (const setter of new Set(effect.match(/set[A-Z]\w+/g))) context[setter] = value => { state[setter] = value; };
   vm.runInContext(effect, vm.createContext(context));
   observer({ uid: 'A' });
-  state.setUndoStack = ['private-A']; state.setBackupText = 'private backup A'; state.setIsModalOpen = true;
+  state.setScheduleHistory = { undo: ['private-A'], redo: ['private-A'] }; state.setBackupText = 'private backup A'; state.setIsModalOpen = true;
   observer({ uid: 'B' });
-  assert.equal(state.setUndoStack.length, 0);
+  assert.equal(state.setScheduleHistory.undo.length, 0);
+  assert.equal(state.setScheduleHistory.redo.length, 0);
   assert.equal(state.setBackupText, '');
   assert.equal(state.setIsModalOpen, false);
 });
